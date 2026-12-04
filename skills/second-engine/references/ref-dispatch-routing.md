@@ -21,7 +21,7 @@
 | capabilities | `CapEff: 0000000000000000` | 假 root，`mount` / `chroot` 不可用 |
 | Landlock | syscall 444 → `errno=38 ENOSYS` | 内核没编，不可用 |
 | 第二个 uid | `uid>=1000` 零条 | 「独立 uid + 0700」做不了 |
-| namespace | proot 无真 namespace | bwrap / firejail 起不来（同红线 19） |
+| namespace | proot 无真 namespace | bwrap / firejail 起不来（同「proot 里不存在挂载隔离」） |
 | ptrace | `PTRACE_TRACEME` 成功、无 yama | **唯一还开着的门**；proot 自身用 ptrace，嵌套未验证 |
 
 ⇒ **真隔离做不到，只能「限额 + 留痕 + 可回滚」。叫最小权限，别叫沙箱。**

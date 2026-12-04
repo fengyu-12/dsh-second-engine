@@ -42,6 +42,8 @@ process.on('unhandledRejection', (e) => {
 })
 
 const PORT = Number(process.env.CLAUDE_BRIDGE_PORT || 8789)
+// 与 Codex 桥一致，只接受本机 Host。
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`])
 const HOST = '127.0.0.1'
 const TOKEN = process.env.CLAUDE_BRIDGE_TOKEN || ''
 const THINKING_FLUSH_MS = 250
@@ -375,14 +377,18 @@ function readJson(req) {
 }
 
 function authorized(req) {
-  if (!TOKEN) return true
   const remote = req.socket.remoteAddress || ''
-  if (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1') return true
-  return req.headers['x-bridge-token'] === TOKEN
+  if (/^(127\.|::1$|::ffff:127\.)/.test(remote)) return true
+  return Boolean(TOKEN) && req.headers['x-bridge-token'] === TOKEN
 }
 
 const server = http.createServer(async (req, res) => {
+  if (!ALLOWED_HOSTS.has(req.headers.host ?? '')) {
+    return json(res, { ok: false, error: 'Host 不在白名单' }, 403)
+  }
   try {
+    if (!authorized(req)) return json(res, { ok: false, error: 'unauthorized' }, 401)
+
     const url = new URL(req.url, `http://127.0.0.1:${PORT}`)
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
@@ -398,8 +404,6 @@ const server = http.createServer(async (req, res) => {
         return json(res, { ok: false, error: `首页读取失败：${PAGE}` }, 500)
       }
     }
-
-    if (!authorized(req)) return json(res, { ok: false, error: 'unauthorized' }, 401)
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
       return json(res, {
@@ -635,6 +639,7 @@ try {
 } catch { /* 凭据缺失时保持空，send 时再报错 */ }
 
 server.listen(PORT, HOST, () => {
+  if (!TOKEN) console.warn('[claude-bridge] 未设置 CLAUDE_BRIDGE_TOKEN，仅允许 loopback 请求')
   process.stdout.write(`claude-bridge listening on http://${HOST}:${PORT}\n`)
 })
 

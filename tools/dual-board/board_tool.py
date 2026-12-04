@@ -96,7 +96,7 @@ def month_bj() -> str:
 
 
 class _Lock:
-    """O_EXCL 锁上下文；超 10 分钟的残留锁视为废弃可接管。"""
+    """O_EXCL 锁上下文；超 10 分钟且无存活持有者的残留锁可接管。"""
 
     def __enter__(self):
         # 数据目录不存在时自建（2026-10-26 修）：BOARD_DIR 默认是脚本所在目录（存在），但 board.sh
@@ -106,7 +106,8 @@ class _Lock:
         for _ in range(LOCK_TRIES):
             try:
                 fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.write(fd, f"pid={os.getpid()} ts={time.time():.0f}\n".encode())
+                self._contents = f"pid={os.getpid()} ts={time.time():.0f}\n".encode()
+                os.write(fd, self._contents)
                 os.close(fd)
                 return self
             except FileExistsError:
@@ -116,6 +117,23 @@ class _Lock:
                     continue
                 if age > STALE_SEC:
                     try:
+                        with open(LOCK, "rb") as f:
+                            if time.time() - os.fstat(f.fileno()).st_mtime <= STALE_SEC:
+                                continue
+                            contents = f.read()
+                        owner = re.fullmatch(rb"pid=([1-9][0-9]*) ts=[0-9]+\n?", contents)
+                        if owner:
+                            # PID 复用可能将已退出的持有者误判为仍存活。
+                            try:
+                                os.kill(int(owner[1]), 0)
+                            except (ProcessLookupError, ValueError, OverflowError):
+                                pass
+                            except PermissionError:
+                                time.sleep(LOCK_SLEEP)
+                                continue
+                            else:
+                                time.sleep(LOCK_SLEEP)
+                                continue
                         os.unlink(LOCK)
                         print(f"warn: 接管废弃锁（age={int(age)}s）", file=sys.stderr)
                         continue
@@ -126,7 +144,10 @@ class _Lock:
 
     def __exit__(self, *exc):
         try:
-            os.unlink(LOCK)
+            with open(LOCK, "rb") as f:
+                contents = f.read()
+            if contents == self._contents:
+                os.unlink(LOCK)
         except FileNotFoundError:
             pass
         return False

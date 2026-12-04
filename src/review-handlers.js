@@ -10,7 +10,7 @@ import { pruneReviewFiles } from './cleanup.js'
 import { completeNativeJob } from './native-completion.js'
 import { appendReviewIssuesBlock, issuesHash, ledgerConverged, ledgerEntryOf, ledgerIndex, parseReviewJson } from './parse.js'
 import { REVIEW_DEFAULT_TOKEN_LIMIT, REVIEW_DEFAULT_WALL_MS, REVIEW_MIN_TOKEN_LIMIT, REVIEW_MIN_WALL_MS, normalizeIssue, normalizeLedgerEntries, normalizeReply, normalizeResponses } from './normalize.js'
-import { buildReviewContext, buildReviewPrompt, clipText, mergeRoundIntoLedger, readReviewOut, spawnReviewRound } from './review-core.js'
+import { buildReviewContext, buildReviewPrompt, cleanupReviewLive, clipText, mergeRoundIntoLedger, readReviewOut, spawnReviewRound } from './review-core.js'
 import { taskWorkdirForEngine, checkTokenBudget, ensureGitBaseline, ensureIssueIds, finalizeJob, isBlockedVerdict, isFinalizingJob, loadKeyring, notifyTask, pruneTasks, readProcStartTime, resolveResponseIds, rtOf, startWatchdog, viewStatus, withConsultPrompt } from './index.js'
 
 // ── 判据冻结（2026-11-06）──
@@ -113,7 +113,11 @@ export async function captureReviewDirty(task) {
 export async function finishReview(task, status, verdict, error, notifyDone = true) {
   await captureReviewDirty(task)
   const effectiveVerdict = applyStaleCheck(task, status, verdict)
-  if (await finalizeReview(task, status, effectiveVerdict, error) && notifyDone) void notifyTask(task)
+  const finalized = await finalizeReview(task, status, effectiveVerdict, error)
+  if (finalized) {
+    for (const outPath of task.reviewOutPaths ?? []) cleanupReviewLive(outPath)
+  }
+  if (finalized && notifyDone) void notifyTask(task)
 }
 
 export function reviewRecord(task) {
@@ -257,9 +261,13 @@ export async function runReview(task, active) {
         : basePrompt
       const outPath = join(CODEX_DIR, `review-${task.id}-r${round}.out`)
       rtOf(task).setOutPath(outPath)
+      const live = { bytes: 0, path: `${outPath}.live`, rotatedAt: 0 }
+      task.live = live
+      task.reviewOutPaths ??= []
+      task.reviewOutPaths.push(outPath)
       // 新一轮：重置活动时间，看门狗从本轮 spawn 起算 300s。
       rtOf(task).heartbeat()
-      const { child, wait, getUsage, getThreadId } = spawnReviewRound({ prompt: withConsultPrompt(prompt, task.id), workdir: task.workdir, envKey, apiKey: active.apiKey, outPath, threadId: resuming ? threadId : null })
+      const { child, wait, getUsage, getThreadId } = spawnReviewRound({ prompt: withConsultPrompt(prompt, task.id), workdir: task.workdir, envKey, apiKey: active.apiKey, outPath, threadId: resuming ? threadId : null, live, onActivity: () => rtOf(task).heartbeat() })
       rtOf(task).setChild(child)
       // 互审的探活身份：startWatchdog 在首轮 spawn 前就启动（那时 child 还是 null）记不到
       // pid —— 每轮 spawn 后补记；轮间空窗（child 已退、下一轮未起）清掉，

@@ -99,7 +99,7 @@ Android 的沙箱模型把环境切碎了：每个 App 各自下载依赖、各�
 | Pi | `127.0.0.1:8788`（`bridge/pi/server.mjs`，`PI_BRIDGE_PORT` 可改） | 面板的桥卡或 `node bridge/pi/server.mjs` |
 | Claude | `127.0.0.1:8789`（`bridge/claude/server.mjs`，`CLAUDE_BRIDGE_PORT` 可改） | 面板的桥卡或 `node bridge/claude/server.mjs` |
 
-三家桥都**自带 token 鉴权**——等于密码，别外传。页面路由是 NDJSON 流，接自研前端时别按一次性 JSON 解析，否则界面静默无反应。
+Codex 桥自带 token 鉴权和 Host 白名单。Pi、Claude 桥的 loopback 连接默认免 token，非 loopback 连接须分别配置 `PI_BRIDGE_TOKEN`、`CLAUDE_BRIDGE_TOKEN`。页面路由是 NDJSON 流，接自研前端时别按一次性 JSON 解析，否则界面静默无反应。
 
 **2026-11-06 新增的三件事**（三家共用同一份前端）：
 
@@ -471,14 +471,14 @@ echo exec      > ~/.dsh/second-engine-mode.txt   # 切回 exec
 
 协议依据：`/root/proj/appserver-spike/MAPPING.md`（事件 → 归一化字段映射，源自 app-server 生成的 JSON Schema）。
 
-## 支持能力一览（v4.4.2）
+## 支持能力一览（v4.4.3）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **4.4.1 启动器自愈 + 备份轮转 + 档位** | ✅ 4.4.1 | ① **启动器自愈**：`codex-env`/`claude-env` 检测 `/usr/local/bin` 入口，缺失或指向过期自动重建软链；`SELF_DIR` 用 `readlink -f` 解析真实路径（软链调用不再找错 `ctl.sh`）② **备份轮转**：`config.toml.bak-*` 纳入轮转且显式保留 `.bak-se`；Claude 提供方配置补写前备份 + 保留 5 份 ③ **推理档位**：Codex 生成器对 GPT 系写 `model_reasoning_effort="medium"`，其它厂商不预设（自动脱落）④ mood-watch 回执测试同步 + 过时注释清理 |
+| **4.4.3 review 实时进度 + 审计修复** | ✅ 4.4.3 | ① **review 实时进度**：`liveBytes`/`activityAt` 随工具调用推进，过程流 `.live` 落盘、5 MB 轮转、收尾清理 ② **审计修复**：token 账本坏行跳过（不再炸派单）、累加改用 `tokenTotal()` 归一化；Pi/Claude 桥补 Host 白名单 + Claude 空 token 时非 loopback 拒绝；看板锁退出/接管校验所有权；README 三桥鉴权描述改为如实 |
 
 
-> 4.4.1 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
+> 4.4.2 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
 
 ## Codex 升到 0.166.0 之后
 

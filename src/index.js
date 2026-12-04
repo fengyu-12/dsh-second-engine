@@ -1301,7 +1301,7 @@ export function cleanupLiveFiles(cutoff, stats) {
     else if (name.startsWith('task-') && name.endsWith('.out.live.1')) id = name.slice('task-'.length, -'.out.live.1'.length)
     else if (name.startsWith('task-') && name.endsWith('.out')) id = name.slice('task-'.length, -'.out'.length)
     else {
-      const m = /^review-(.+)-r\d+\.out$/.exec(name)
+      const m = /^review-(.+)-r\d+\.out(?:\.live(?:\.1)?)?$/.exec(name)
       if (m !== null) id = m[1]
       else continue
     }

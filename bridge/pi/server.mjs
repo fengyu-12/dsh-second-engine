@@ -21,6 +21,8 @@ import { join } from 'node:path'
 import { resolvePiProvider } from '../../src/engine/pi-probe.js'
 
 const PORT = Number(process.env.PI_BRIDGE_PORT || 8788)
+// 与 Codex 桥一致，只接受本机 Host。
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`])
 const HOST = process.env.PI_BRIDGE_HOST || '127.0.0.1'
 const CWD = process.env.PI_BRIDGE_CWD || process.cwd()
 const TOKEN = process.env.PI_BRIDGE_TOKEN || ''
@@ -185,6 +187,9 @@ function authed(req) {
 }
 
 const server = createServer(async (req, res) => {
+  if (!ALLOWED_HOSTS.has(req.headers.host ?? '')) {
+    return send(res, 403, { ok: false, error: 'Host 不在白名单' })
+  }
   const url = new URL(req.url, `http://${HOST}:${PORT}`)
   try {
     if (url.pathname === '/api/health') {

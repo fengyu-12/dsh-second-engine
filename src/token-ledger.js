@@ -17,17 +17,28 @@ export function ledgerSummary(path) {
   try { raw = readFileSync(path, 'utf8') } catch (e) { if (e.code === 'ENOENT') return { knownTokens: 0, unknown: 0, jobs: 0 }; throw e }
   const seen = new Set()
   let knownTokens = 0, unknown = 0
-  for (const line of raw.split('\n').filter(Boolean)) {
-    const row = JSON.parse(line)
-    if (typeof row.id !== 'string') throw new Error('invalid token ledger row')
+  for (const [index, line] of raw.split('\n').entries()) {
+    if (!line) continue
+    let row
+    try {
+      row = JSON.parse(line)
+      if (typeof row?.id !== 'string') throw new Error('invalid token ledger id')
+    } catch {
+      console.warn(`invalid token ledger row at line ${index + 1}`)
+      continue
+    }
     if (seen.has(row.id)) continue
     seen.add(row.id)
-    if (tokenTotal(row.tokens) !== null) knownTokens += row.tokens
+    const total = tokenTotal(row.tokens)
+    if (total !== null) knownTokens += total
     if (row.usage !== 'known') unknown++
   }
   return { knownTokens, unknown, jobs: seen.size }
 }
 export function recordTokens(path, id, source, tokens, unknown = tokens === null) {
+  if (tokens !== null && (!Number.isSafeInteger(tokens) || tokens < 0)) {
+    throw new TypeError('tokens must be null or a non-negative safe integer')
+  }
   mkdirSync(dirname(path), { recursive: true })
   appendFileSync(path, JSON.stringify({ id, source, usage: unknown ? 'unknown' : 'known', tokens, at: new Date().toISOString() }) + '\n', { mode: 0o600 })
 }

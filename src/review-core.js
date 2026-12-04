@@ -11,7 +11,7 @@
 //   REVIEW_TEMPLATE / REVIEW_RAW_CLIP / clipText / canonicalIssueText / pointJaccard /
 //   ISSUE_MERGE_* 阈值 / resolveCodexBinary / REVIEW_MATERIAL_* 标记
 
-import { readFileSync, unlinkSync, accessSync, constants } from 'node:fs'
+import { readFileSync, unlinkSync, accessSync, constants, createWriteStream, openSync, renameSync } from 'node:fs'
 import { join, delimiter } from 'node:path'
 import { spawnLimited } from './process-safety.js'
 import { issueTrigrams, ledgerEntryOf, ledgerIndex, issueTextFingerprint, parseTokensUsed } from './parse.js'
@@ -164,7 +164,57 @@ export function buildReviewPrompt(content, prev, context, reply, resume = false)
 // threadId 非空 → `exec resume <threadId>` 续同一会话；缺省/空 → 新开一轮（不带 --ephemeral，
 // 会话落盘才能被 resume）。两种形态都带 --json：stdout 逐行 JSONL，抽 thread.started.thread_id
 // 与 turn.completed.usage。解析不到 threadId 时 getThreadId() 返回 null，由调用方回退新开。
-export function spawnReviewRound({ prompt, workdir, envKey, apiKey, outPath, threadId = null }) {
+export const REVIEW_LIVE_ROTATE_BYTES = 5 * 1024 * 1024
+
+// Writes process output asynchronously. Stream and rotation operations are injectable for tests.
+export function createReviewLiveWriter({
+  outPath,
+  live,
+  onActivity = () => {},
+  rotateBytes = REVIEW_LIVE_ROTATE_BYTES,
+  streamFactory = (path, options) => createWriteStream(path, options),
+  rotate = (path) => renameSync(path, `${path}.1`),
+  open = (path) => openSync(path, 'a'),
+}) {
+  const livePath = `${outPath}.live`
+  const makeStream = (options = { flags: 'a' }) => {
+    const stream = streamFactory(livePath, options)
+    stream.on('error', () => {})
+    return stream
+  }
+  let stream = makeStream()
+  const write = (buf) => {
+    live.bytes += buf.length
+    onActivity()
+    if (live.bytes - live.rotatedAt > rotateBytes && !stream.pending && !stream.destroyed) {
+      let renamed = false
+      try {
+        rotate(livePath)
+        renamed = true
+        const next = makeStream({ fd: open(livePath) })
+        const previous = stream
+        stream = next
+        live.rotatedAt = live.bytes
+        previous.end()
+      } catch {
+        if (renamed) {
+          try { renameSync(`${livePath}.1`, livePath) } catch {}
+        }
+      }
+    }
+    stream.write(buf)
+  }
+  const end = () => stream.end()
+  return { write, end }
+}
+
+export function cleanupReviewLive(outPath) {
+  for (const suffix of ['.live', '.live.1']) {
+    try { unlinkSync(`${outPath}${suffix}`) } catch {}
+  }
+}
+
+export function spawnReviewRound({ prompt, workdir, envKey, apiKey, outPath, threadId = null, live = { bytes: 0, rotatedAt: 0 }, onActivity = () => {} }) {
   // 与 /task 同改：提示词走 stdin（'-' 占位），argv 不携带正文，免疫 pkill -f 误杀父进程。
   const resumeId = typeof threadId === 'string' && threadId.trim() !== '' ? threadId.trim() : null
   const args = resumeId === null
@@ -184,6 +234,7 @@ export function spawnReviewRound({ prompt, workdir, envKey, apiKey, outPath, thr
   // 这里顺带**只留尾部 8KB**：既排空了管道，又能从尾巴上抽 codex 自报的 "tokens used"
   // （文本形态的兜底用量来源）—— **别改回 resume()**（那样就拿不到用量了）。
   let tail = ''
+  const liveWriter = createReviewLiveWriter({ outPath, live, onActivity })
   const keepTail = (buf) => { tail = (tail + buf.toString()).slice(-8192) }
   // --json 事件按行解析（沿用现有按行方式）：只认完整行，单行上限 1MB（超长行整行丢弃，免内存涨）。
   let lineBuf = ''
@@ -212,14 +263,17 @@ export function spawnReviewRound({ prompt, workdir, envKey, apiKey, outPath, thr
     }
     if (lineBuf.length > 1048576) lineBuf = ''
   }
+  child.stdout?.on('data', liveWriter.write)
   child.stdout?.on('data', keepTail)
   child.stdout?.on('data', scanStdout)
+  child.stderr?.on('data', liveWriter.write)
   child.stderr?.on('data', keepTail)
   const wait = new Promise((resolve) => {
     let settled = false
     const done = (code) => {
       if (settled) return
       settled = true
+      liveWriter.end()
       // 末行无换行结尾时补扫一次。
       if (lineBuf.trim() !== '') { onLine(lineBuf.trim()); lineBuf = '' }
       resolve(Number.isInteger(code) ? code : -1)
