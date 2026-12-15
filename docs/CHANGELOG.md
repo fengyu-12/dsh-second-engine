@@ -6,6 +6,7 @@
 
 | 版本 | 关键点 |
 |---|---|
+| **4.4.4** | 聊天桥 busy/写锁修复（P0+P1）：发送前服务端 `thread/read` 实时复核、`threadReallyBusy()` 改忙/空闲/未知三态、WS 重连后按 turnId 对账、前端不再本地硬拦截；思考档标签改英文；看板协议标题改「引擎协作看板协议」；child-exit 的 ESRCH 不再记审计噪声 |
 | **4.4.3** | review 实时进度（`liveBytes`/`activityAt` 随工具调用推进；`.live` 落盘/5 MB 轮转/收尾清理）；审计修复：账本坏行容错 + 累加归一化、Pi/Claude 桥 Host 白名单、看板锁所有权、三桥鉴权文档如实 |
 | **4.4.2** | mood-watch 同一 abort 窗口只提醒一次（窗口指纹去重）；`second_engine_task` TIMEOUT 回传已建任务 id（防误判重派）；notify-router 统一通知模块（未接入）；`engine-upgrade.sh` 三引擎一键查版本/升级；dual-board 运维 README；SKILL 超时补救；SKILL 编排线（2.5/2.6/2.7/2.9）下沉 `references/ref-orchestration.md`（471→367 行）|
 | **4.4.1** | 启动器自愈入口 + `SELF_DIR` readlink、备份轮转补盲区（`.bak-se` 保留 / Claude 补备份）、Codex 默认档位 medium（GPT 系，其它不预设）|

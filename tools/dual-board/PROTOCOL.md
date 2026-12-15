@@ -1,4 +1,4 @@
-# 双引擎协作看板协议 v1.4（2026-10-14）
+# 引擎协作看板协议
 
 > **v1.4 修订（2026-10-14，双方确认）**：新增 `board.sh ready`（只读列出「前置已满足、现在可开工」的下一步，§九.7）与 `trace_search.py` 过程级检索（§十三）；脚本唯一真身在插件 `tools/dual-board/`；`~/proj/dual-board/` **只放数据**（board.json / channel.md / inbox / archive），旧副本已于 2026-10-28 删除。提案文件已归档（2026-11-10 清理，`proposals/` 目录按需重建）。
 

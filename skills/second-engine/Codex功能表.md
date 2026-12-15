@@ -2,7 +2,7 @@
 
 > **用途**：不用每次去翻 GitHub release notes，需要什么能力直接查这张表。
 > **维护**：每次升级 Codex 后跑 §4 的检查清单，把新增/移除补进 §3，把开关变化补进 §1。
-> **当前版本**：`0.172.0`（2026-11-25 升级，npmmirror 平台包；**有回滚物** —— `<Codex 安装目录>/codex.bak-0.171.0` 与 `codex-code-mode-host.bak-0.171.0`）。三关检验（0.172.0 实测，2026-11-25）：工具面 **9 条**（exec_command / write_stdin / request_user_input / view_image / multi_agent_v1 / get_goal / create_goal / update_goal / web_search）· 执行链 **5/5**（appserver+流式进度 / cancel 真打断无残留 / exec 回归）· `dsh-dep-check` 全 OK。⚠️ 0.172.0 官方 release body 未拉取，只做了本机三关检验。⚠️ **升级窗口**（2026-11-14 实测）：替换二进制期间在跑或新派的任务会 **exit 127**（当时 active 被切到 claude，撞上 npm 换件窗口）；升级前查 `active` 与在跑任务、升级后把 active 切回 codex。⚠️ 0.167 的 **sidecar 路径回归**（§6.1）在 0.169 **未复验**；本周实测 sidecar 两处硬链仍在用（`<Codex 安装目录>/codex-code-mode-host` + `/.l2s/`）。
+> **当前版本**：`0.176.0`（2026-12-11 升级，npm 平台包；**有回滚物** —— `<Codex 安装目录>/codex.bak-0.174.0.bin` 与 `codex-code-mode-host.bak-0.174.0`）。三关检验（0.176.0 实测，2026-12-11）：工具面 **8 条**（exec_command / write_stdin / message_user / view_image / list_agent_models / multi_agent_v1 / goals / web_search）· 执行链 **5/5** · `dsh-dep-check` 全 OK。⚠️ **0.176.0 官方 release notes 未发布**（GitHub 仅 alpha 标签），工具面变化为实测结论。⚠️ 升级窗口（2026-11-14 实测）：替换二进制期间在跑或新派的任务会 **exit 127**；升级前查 `active` 与在跑任务。
 > **二进制**：`<Codex 安装目录>/codex`（musl 静态单文件，`/usr/local/bin/codex` 软链过去）；sidecar 两处硬链缺一即废 —— `<Codex 安装目录>/codex-code-mode-host` + **`/.l2s/codex-code-mode-host`**（0.167 实际读后者）。
 > **升级方式（2026-11-07 实测修订 —— GitHub release 直连又通了）**：`curl -fL -o pkg.tgz https://github.com/openai/codex/releases/download/rust-v<版本>/codex-package-aarch64-unknown-linux-musl.tar.gz`（0.167.0 = 187,844,332 B / 4 分 4 秒 ≈ 749 KB/s），**同时下 `codex-package_SHA256SUMS` 逐字节校验**（该 SUMS 只覆盖 `codex-package-*`，不覆盖单件 `codex-*`）。备选：npmmirror 平台包（0.166.0 = 164,402,913 B ≈ 3 分钟）。⚠️ 源可达性会变：10-31 记「release 走不动」、11-07 实测 749 KB/s ⇒ 每次先探再信。
 > **包内结构与取用**：整包 `codex-package` = `bin/codex`(~267 MB) + `bin/codex-code-mode-host`(~69 MB) + `bin/codex-exec-server`(67 MB) + `codex-path/rg`(4.4 MB) + `codex-resources/{bwrap,voice}`(53 MB)。**2026-11-07 实测只留前两个二进制**：删掉 exec-server / rg / bwrap / voice 后 `exec` 与 `app-server` 均正常（second-engine 源码对它们 0 引用、系统已有 `/usr/bin/rg`、proot 无 bwrap 沙箱）⇒ 最终占用 335 MB。替换姿势：旧件留档 → `ln` 硬链落位 → `codex --version` **外加一次工具调用**复核（仅验版本会漏掉 sidecar 断链，2026-11-07 就这么假绿过一次）。
@@ -79,7 +79,7 @@ codex remote-control | exec-server | cloud | sandbox | debug   # 0.163 面里已
 
 ---
 
-## 3. Codex 现版本功能（`0.172.0`；功能明细为 0.171.0 实测，0.172.0 未复验）
+## 3. Codex 现版本功能（`0.176.0`；功能明细为 0.171.0 实测，0.173–0.176 未逐条复验）
 
 > **维护方式：主 AI 自己拉 · 不留存历史版本** —— 不逐版累积（没完没了、永远追着上游跑）。每次升级后重新拉一遍**整节覆盖**，只留**当下版本的具体变更与修复**。
 >
@@ -88,14 +88,15 @@ codex remote-control | exec-server | cloud | sandbox | debug   # 0.163 面里已
 
 
 
-**0.172.0 变更（2026-11-24 发布 · 本机 2026-11-25 升级实测）**
+**0.176.0 变更（2026-12-09 发布 · 本机 2026-12-11 升级实测）**
 
-- **新功能（与本机相关）**：TUI 里从搜索结果 / transcript 打开 thread 链接（含嵌套 agent）；`Tab` 补全 slash 命令参数（`/mcp lo` → `/mcp login`）；agent command center 用 `Shift+Up/Down` 跳任务组；**可选 stdio MCP server 默认懒启动**（首次工具调用才起）；`config.toml` 可给单个 connected app tool 设 approval reviewer；app-server 客户端 setup / login 可选 Amazon Bedrock Runtime。
-- **修复（与本机相关）**：`codex exec resume` 恢复 saved sandbox 权限、工作目录、workspace roots（#62194）；跨 OS remote session 保留工作目录 / 可写路径 / workspace roots；provider 错误在流里一到就上报，并标明是哪个 **API spend limit** 触顶（#62329/#62356）；中断父 turn 保留子 agent 排队回复（#62348）；`PageUp/PageDown` 提交长选项；Cloud 回复晚到原位更新。
-- **变更 / chores**：Code Mode 所有宿主连接改走 **gRPC**，`code_mode_host_grpc` 设置弃用（#62476）；Python 工具依赖按 lockfile 校验哈希。文档：内置 `openai-docs` skill 覆盖 GPT-6.2 Astra/Sol 迁移。
-- 三关检验（2026-11-25 本机）：工具面 9 条不变 · 执行链 5/5 · `dsh-dep-check` 全 OK。
+- **工具面 8 条**：移除 `request_user_input` / `get_goal` / `create_goal` / `update_goal`；新增 `message_user` / `list_agent_models` / `goals`。插件侧只有 `app-server-client.js:210` 注释提及旧名，**无硬依赖**。
+- **0.175.0 带进同一升级窗口的关键变更**：新增 `codex exec --cloud`（Cloud 任务 / resume / JSON 流）；`/diff` 覆盖全 worktree 的 staged/unstaged/untracked；TUI 宽度可配、Unicode 快捷键；自定义 provider 限流在 `/status` 显示；Agent Plugins 可在 `plugin.json` 声明 hooks。**破坏性**：`-c`/`--config` 弃用（仅 legacy 键）；移除 `codex cloud` / `codex apply` 命令。
+- **修复（与本机相关）**：Unix 下 `codex exec` 输出管道阻塞时仍可中断（#65099）；`--add-dir` 目录在本地会话保留；`--approve-for-me` 不再带到后续会话。
+- 三关检验（2026-12-11 本机）：工具面 8 条 · 执行链 5/5 · `dsh-dep-check` 全 OK。
+- ⚠️ 0.176.0 官方 release notes 未发布，工具面变化为实测结论。
 
-> 旧版本（0.171 及更早）明细已按上面的维护规则整节移除，不再留档。
+> 旧版本（0.175 及更早）明细已按上面的维护规则整节移除，不再留档。
 
 **命令面（`codex --help` 实测，供速查）**
 

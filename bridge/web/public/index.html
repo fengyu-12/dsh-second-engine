@@ -999,7 +999,7 @@ async function openThread(id) {
     setStatus(entries.length ? `已载入 ${entries.length} 条` : '这条会话没有文本记录');
     if (currentBusy) {
       // 别只说"被占用"就完事：把真正的锁持有者查出来，用户才知道该去关谁
-      noteFresh('这条会话在 app-server 里还是 active：可以看，但在这里发消息会被拦住。正在查是谁占着写锁…', 'warn');
+      noteFresh('列表显示会话正在运行，发送时会重新确认。正在查是谁占着写锁…', 'warn');
       checkLockOwner(id);
     }
     else if (hit?.pending) addNote('这是终端刚开、还没说话的新会话：它还没落盘，网页暂时接管不了。去终端里说一句，之后两边都能发。', 'warn');
@@ -1035,7 +1035,7 @@ const runtimeEffortBtn = $('#runtime-effort-btn');
 const runtimeEffortMenu = $('#runtime-effort-menu');
 const runtimeEffortCur = $('#runtime-effort-cur');
 let runtimeSettingsBusy = false;
-const EFFORT_LABELS = { off:'关', minimal:'最少', low:'低', medium:'中', high:'高', xhigh:'极高', max:'最大' };
+const EFFORT_LABELS = { off:'off', minimal:'minimal', low:'low', medium:'medium', high:'high', xhigh:'xhigh', max:'max' };
 
 function closeEffortMenu() {
   runtimeEffortMenu.hidden = true;
@@ -1444,24 +1444,13 @@ async function send() {
   const text = input.value.trim();
   if (!text) return;
   if (!TOKEN) { addNote('没有 token：请用启动时打印的完整网址打开本页', 'error'); return; }
-  if (threadId && currentBusy) {
-    setStatus('会话被占用');
-    noteFresh('这条会话在 app-server 里还是 active，发不出去。正在查是谁占着写锁…', 'warn');
-    checkLockOwner(threadId);
-    return;
-  }
-
-  addMessage('me', text);
-  input.value = '';
-  input.style.height = 'auto';
+  if (controller) return;
+  const draft = input.value;
   $('#send').disabled = true;
-  $('#stop').disabled = false;
-  setStatus('运行中…');
+  setStatus('确认会话状态…');
   const t0 = Date.now();
   ended = false;
-  const tick = setInterval(() => {
-    if (!ended) setStatus(`运行中 ${Math.round((Date.now() - t0) / 1000)}s`);
-  }, 500);
+  let tick;
 
   controller = new AbortController();
   const startingFresh = !threadId;
@@ -1477,10 +1466,25 @@ async function send() {
     if (!resp.ok) {
       let detail = resp.statusText;
       try { detail = (await resp.json()).error || detail; } catch {}
+      if (resp.status === 409) {
+        currentBusy = true;
+        setStatus('会话被占用');
+      } else setStatus(resp.status === 503 ? '会话状态未知' : '发送失败');
       addNote(detail, 'error');
       return;
     }
 
+    currentBusy = false;
+    addMessage('me', text);
+    if (input.value === draft) {
+      input.value = '';
+      input.style.height = 'auto';
+    }
+    $('#stop').disabled = false;
+    setStatus('运行中…');
+    tick = setInterval(() => {
+      if (!ended) setStatus(`运行中 ${Math.round((Date.now() - t0) / 1000)}s`);
+    }, 500);
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -1523,6 +1527,7 @@ async function send() {
       }
     }
   } catch (err) {
+    if (!tick) setStatus('发送失败');
     if (err.name === 'AbortError') addNote('已中断', 'warn');
     else addNote(String(err.message || err), 'error');
   } finally {

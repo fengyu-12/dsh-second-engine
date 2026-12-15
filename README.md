@@ -471,14 +471,14 @@ echo exec      > ~/.dsh/second-engine-mode.txt   # 切回 exec
 
 协议依据：`/root/proj/appserver-spike/MAPPING.md`（事件 → 归一化字段映射，源自 app-server 生成的 JSON Schema）。
 
-## 支持能力一览（v4.4.3）
+## 支持能力一览（v4.4.4）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **4.4.3 review 实时进度 + 审计修复** | ✅ 4.4.3 | ① **review 实时进度**：`liveBytes`/`activityAt` 随工具调用推进，过程流 `.live` 落盘、5 MB 轮转、收尾清理 ② **审计修复**：token 账本坏行跳过（不再炸派单）、累加改用 `tokenTotal()` 归一化；Pi/Claude 桥补 Host 白名单 + Claude 空 token 时非 loopback 拒绝；看板锁退出/接管校验所有权；README 三桥鉴权描述改为如实 |
+| **4.4.4 聊天桥修复 + 协议改名** | ✅ 4.4.4 | ① **聊天桥 busy/写锁修复（P0+P1）**：发送前服务端 `thread/read` 实时复核、`threadReallyBusy()` 忙/空闲/未知三态、WS 重连按 turnId 对账、前端不再本地硬拦截 ② **思考档标签改英文**：`EFFORT_LABELS` → `off/minimal/low/medium/high/xhigh/max` ③ **看板协议改名**：`PROTOCOL.md` 标题→「引擎协作看板协议」 ④ **审计噪声**：child-exit 的 ESRCH 不再记 `process-group-cleanup-failure` |
 
 
-> 4.4.2 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
+> 4.4.3 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
 
 ## Codex 升到 0.166.0 之后
 

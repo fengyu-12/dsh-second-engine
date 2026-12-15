@@ -109,7 +109,12 @@ export function spawnLimited(command, args = [], options = {}, engine = 'unknown
     finishSpawnAudit(child, code, signal)
     // Leader 已退，仍清掉可能残留的孙进程；此处必须绕过 killGroup 的守卫，
     // 因为 exitCode 已置位，但 check-then-kill 仍可能撞上 PGID 消失/复用竞态。
-    if (!signalGroup(child.pid, 'SIGKILL')) auditCleanupFailure(child.pid, 'SIGKILL', 'child-exit')
+    // ESRCH（组已空）是正常态——没有残留可清，不算失败、不记 audit；
+    // 只有其它错误（EPERM 等）才记。signalGroup 把两者都压成了 false，别再用它判断。
+    if (Number.isInteger(child.pid) && child.pid > 0) {
+      try { process.kill(-child.pid, 'SIGKILL') }
+      catch (err) { if (err?.code !== 'ESRCH') auditCleanupFailure(child.pid, 'SIGKILL', 'child-exit') }
+    }
     liveGroups.delete(child.pid)
   })
   child.once('error', () => { finishSpawnAudit(child, -1); liveGroups.delete(child.pid) })

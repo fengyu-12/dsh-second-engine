@@ -239,15 +239,40 @@ function threadRow(t, { pending = false } = {}) {
   };
 }
 
-// 网页崩过之后可能留下"断了线、也没人收尾"的条目。真去问一次所有者：
-// 那条会话其实不忙，就说明是个残留，丢掉它 —— 否则 409 会把这条会话永久锁死。
+// 列表只是快照。只有明确的非运行状态才能放行，协议异常也按未知处理。
 async function threadReallyBusy(threadId) {
   try {
-    const r = await as.call('thread/read', { threadId }, 15000);
-    return isBusyThread(r.thread);
+    const { thread } = await as.call('thread/read', { threadId }, 15000);
+    if (thread?.id !== threadId) return null;
+    if (isBusyThread(thread)) return true;
+    if (['idle', 'notLoaded'].includes(thread.status?.type)) return false;
   } catch {
-    return false;
+    // 读取失败不能解除写锁。
   }
+  return null;
+}
+
+function isCurrent(entry, turnId) {
+  return !entry.finished && active.get(entry.threadId) === entry && entry.turnId === turnId;
+}
+
+async function reconcileThread(threadId, reconnect = false) {
+  const entry = active.get(threadId);
+  const turnId = entry?.turnId;
+  let busy = await threadReallyBusy(threadId);
+  if (!entry || !isCurrent(entry, turnId)) return busy;
+  if (reconnect && busy === true) {
+    await as.call('thread/resume', { threadId }, 120000);
+    if (!isCurrent(entry, turnId)) return busy;
+    // 完成通知可能恰好落在首次读取与恢复订阅之间。
+    busy = await threadReallyBusy(threadId);
+  }
+  if (busy === false && turnId && isCurrent(entry, turnId)) {
+    entry.send({ kind: 'note', level: 'warn', text: '会话已空闲，未收到完成通知，请重新载入查看结果。' });
+    entry.send({ kind: 'end' });
+    finish(entry, turnId);
+  }
+  return busy;
 }
 
 // ── 会话写锁持有者探测 ──────────────────────────────────────────────────────
@@ -352,6 +377,8 @@ async function lockHolder(threadId) {
 as.on('notification', (msg) => {
   const p = msg.params || {};
   const a = p.threadId ? active.get(p.threadId) : null;
+  const eventTurnId = p.turn?.id || p.turnId;
+  if (a?.turnId && eventTurnId && eventTurnId !== a.turnId) return;
   switch (msg.method) {
     case 'item/agentMessage/delta':
       if (a) a.send({ kind: 'text', text: p.delta || '' });
@@ -379,7 +406,7 @@ as.on('notification', (msg) => {
       }
       break;
     case 'turn/completed': {
-      if (!a) break;
+      if (!a?.turnId || eventTurnId !== a.turnId) break;
       const turn = p.turn || {};
       if (turn.error) {
         a.ok = false;
@@ -387,7 +414,7 @@ as.on('notification', (msg) => {
       }
       a.send({ kind: 'end', usage: a.usage ? { output_tokens: a.usage.outputTokens } : null });
       a.send({ kind: 'done', ok: a.ok && turn.status !== 'failed', ms: Date.now() - a.started });
-      finish(a);
+      finish(a, eventTurnId);
       break;
     }
     default:
@@ -396,10 +423,17 @@ as.on('notification', (msg) => {
 });
 
 as.on('serverRequest', (msg) => log(`婉拒服务端请求 ${msg.method}`));
-as.on('ready', () => log(`app-server 就绪 ${AS_URL}`));
+as.on('ready', () => {
+  log(`app-server 就绪 ${AS_URL}`);
+  for (const id of active.keys()) {
+    reconcileThread(id, true).then((busy) => {
+      if (busy === null) log(`重连后会话状态未知，保留条目：${id.slice(0, 8)}`);
+    }).catch(() => log(`重连后恢复订阅失败：${id.slice(0, 8)}`));
+  }
+});
 
-function finish(a) {
-  if (a.finished) return;
+function finish(a, turnId) {
+  if (!isCurrent(a, turnId)) return;
   a.finished = true;
   clearTimeout(a.timer);
   active.delete(a.threadId);
@@ -632,37 +666,58 @@ async function handlePostConfig(req, res) {
   });
 }
 
+// 同线程串行化复核和 resume，防止两个请求同时通过空闲检查。
+const starting = new Set();
+
 async function handleSend(req, res, payload) {
-  let threadId = typeof payload.threadId === 'string' && payload.threadId ? payload.threadId : null;
+  const threadId = typeof payload.threadId === 'string' && payload.threadId ? payload.threadId : null;
   const text = typeof payload.text === 'string' ? payload.text.trim() : '';
   if (!text) return json(res, 400, { error: '内容为空' });
-  if (threadId && active.has(threadId)) {
-    const cur = active.get(threadId);
-    if (cur.detached && !(await threadReallyBusy(threadId))) {
-      log(`清掉残留条目（${threadId.slice(0, 8)}，挂起 ${Math.round((Date.now() - cur.started) / 1000)}s）`);
-      finish(cur);
-    } else {
+  if (!threadId) return startTurn(res, null, text);
+  if (starting.has(threadId)) return json(res, 409, { error: '这一轮正在启动，请稍后重试。' });
+  starting.add(threadId);
+  try {
+    const busy = await reconcileThread(threadId);
+    if (busy === null) return json(res, 503, { error: '无法确认会话状态，未发送，请稍后重试。' });
+    if (busy || active.has(threadId)) {
       return json(res, 409, { error: '这一轮还在跑，先等它结束或点「中断」' });
     }
+    if (res.destroyed) return;
+    // resume 才会订阅 delta 和完成通知。复核与订阅之间其他客户端也可能启动新回合。
+    try {
+      const resumed = await as.call('thread/resume', { threadId }, 120000);
+      if (isBusyThread(resumed.thread)) return json(res, 409, { error: '会话已开始新回合，请稍后重试。' });
+    } catch (err) {
+      return json(res, /active writer/i.test(err.message) ? 409 : 502, { error: openThreadError(err) });
+    }
+    if (!res.destroyed) return startTurn(res, threadId, text);
+  } finally {
+    starting.delete(threadId);
   }
+}
 
+function openThreadError(err) {
+  const detail = err.message || String(err);
+  return /active writer/i.test(detail)
+    ? '这条会话被另一个进程占着（多半是没走 --remote 的终端 TUI）。去那个终端里说，或先退出它再来。'
+    : /no rollout found|no saved session|not loaded/i.test(detail)
+      ? '这条会话还没有落盘（还没说过第一句话），网页接管不了 —— 去终端里说一句，它就活了，之后两边都能发。'
+      : `开不了会话：${detail}`;
+}
+
+async function startTurn(res, threadId, text) {
   res.writeHead(200, {
     'content-type': 'application/x-ndjson; charset=utf-8',
     'cache-control': 'no-store',
     'x-accel-buffering': 'no',
   });
+  res.flushHeaders();
   const send = (obj) => {
     if (!res.writableEnded) res.write(`${JSON.stringify(obj)}\n`);
   };
 
   try {
-    if (threadId) {
-      // 必须先 resume：**resume 才是订阅**。不 resume 就收不到 item/agentMessage/delta 和
-      // turn/completed（实测 2026-09-23：跳过 resume 直接 turn/start，回合跑完了桥一个通知都没收到，
-      // 网页会一直挂"运行中"）。代价是"还没落盘的会话"resume 会失败（no rollout found）——
-      // 那种会话只能先在终端说第一句，落盘后才接管得了。
-      await as.call('thread/resume', { threadId }, 120000);
-    } else {
+    if (!threadId) {
       const started = await as.call('thread/start', {
         cwd: WORKDIR,
         approvalPolicy: 'never',
@@ -674,12 +729,7 @@ async function handleSend(req, res, payload) {
       send({ kind: 'meta', threadId });
     }
   } catch (err) {
-    const detail = err.message || String(err);
-    const msg = /active writer/i.test(detail)
-      ? '这条会话被另一个进程占着（多半是没走 --remote 的终端 TUI）。去那个终端里说，或先退出它再来。'
-      : /no rollout found|no saved session|not loaded/i.test(detail)
-        ? '这条会话还没有落盘（还没说过第一句话），网页接管不了 —— 去终端里说一句，它就活了，之后两边都能发。'
-        : `开不了会话：${detail}`;
+    const msg = openThreadError(err);
     send({ kind: 'note', level: 'error', text: msg });
     send({ kind: 'done', ok: false, ms: 0 });
     return res.end();
@@ -690,18 +740,25 @@ async function handleSend(req, res, payload) {
 
   try {
     const started = await as.call('turn/start', { threadId, input: [{ type: 'text', text }] }, 120000);
+    if (entry.finished) return;
     entry.turnId = started.turn?.id || entry.turnId;
     tryPendingCancel(entry).catch((err) => log(`补发中断失败：${err.message}`));
   } catch (err) {
-    send({ kind: 'note', level: 'error', text: `发不出去：${err.message || err}` });
-    send({ kind: 'done', ok: false, ms: Date.now() - entry.started });
-    return finish(entry);
+    if (entry.finished) return;
+    if (!entry.turnId) {
+      send({ kind: 'note', level: 'error', text: `发不出去：${err.message || err}` });
+      send({ kind: 'done', ok: false, ms: Date.now() - entry.started });
+      return finish(entry, null);
+    }
+    // 已收到 turn/started，RPC 超时也不能把正在执行的回合解锁。
+    log(`启动响应丢失，保留已启动回合：${threadId.slice(0, 8)}`);
   }
 
   entry.timer = setTimeout(() => {
     send({ kind: 'note', level: 'error', text: `超时 ${Math.round(TURN_TIMEOUT_MS / 1000)}s，已中断` });
     entry.ok = false;
-    interrupt(threadId, entry.turnId).finally(() => finish(entry));
+    const turnId = entry.turnId;
+    interrupt(threadId, turnId).finally(() => finish(entry, turnId));
   }, TURN_TIMEOUT_MS);
 
   // 网页断开（切后台/锁屏/刷新）**不中断**：这一轮继续跑，结果照样写进会话，
