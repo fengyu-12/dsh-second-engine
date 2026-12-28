@@ -5,7 +5,9 @@ description: 操作第二引擎（Codex/Pi/Claude Code，设置页切换）：�
 
 # second-engine · 第二引擎操作流程（Codex / Pi / Claude Code）
 
-**本机引擎现状**：Codex **当前 0.177.3**（2026-12-13 升级）· Claude Code 2.1.346 · Pi 1.10.0。
+**本机运行引擎现状**：Codex **0.179.0** · Claude Code 2.1.353 · Pi 1.10.0。
+
+> 版本维护只动这几处：SKILL.md 的「本机运行引擎现状」（grep 锚）与分卷里的「盘上运行状态」（grep 锚）；每次升级**整节删除旧节、换成新节**（不追加、不攒历史）；不写升级时间线、不写更新摘要。
 
 **怎么用这份文件**：第 1 节是**该不该派**（每次派单都撞得到的第一关）；第 2 节是**规划**（整条路值不值得走 / 派给谁 / 怎么分工）；第 3 节是**操作**（怎么写单 / 怎么收单 / 异常降级）；第 4 节是档案，要时才查。
 
@@ -282,11 +284,11 @@ CHECKPOINTS:
 3. 预计剩余工作量超过 2 个文件时，停下等我确认
 ```
 
-## 3.5 复核怎么发、怎么收敛（2026-10-25/26 已落地，源码复核在案）
+## 3.5 复核怎么发、怎么收敛
 
 - **一次只发一条复核**（同一内容重复发起没有信息增量）。**默认 1 轮**（`REVIEW_DEFAULT_ROUNDS=1`，2026-11-07 起），`roundsChoices:[1,3,5]`；要自动多轮就显式传 `rounds`，响应回 `maxRounds` 可核对。**多轮走同一 thread**（2026-11-07 起）：第 2 轮用 `exec resume <threadId>` 续审，模型自己记得前几轮，不再每轮回灌 prev/reply；threadId 解析失败会回退新开一轮（`task.resumeFallback` 可查）。**不每轮裁决，最终结论一次上交用户**（`reviewRounds` 是上限不是目标）。发起时写清三件事：被审对象是什么（含路径）、验收到什么程度算过、几轮内不收敛就停。
 - 生命周期：结果落盘 `~/.codex/reviews/<id>.json`（`GET /api/reviews?limit=` 可列）；收尾时未决问题摘成 `[REVIEW_ISSUES]` 追加进复核任务 output（**收单必读**）；复核窗口内工作区被改动会记 `reviewDirty`（证据、非归因）。
-- **判据冻结 / stale（2026-11-06 落地）**：`POST /api/review` 可带 `files:["相对 workdir 的路径", …]`。服务端发起时冻结 `content` 的 sha256 + 各文件的内容哈希，收尾前重算，不一致即判 stale（`status` 仍是 `done`、记录里 `stale:true`、`verdict` 换成 `'stale'`、原值收进 `staleOf`），**旧结论不发布**。⚠️ **不传 `files` 时只有 `content` 参与比对，而内存里的 content 不会变 ⇒ 等于没开 stale 检测**；要它真的生效，得把「复核期间可能被改的文件」列进 `files`。
+- **判据冻结 / stale**：`POST /api/review` 可带 `files:["相对 workdir 的路径", …]`。服务端发起时冻结 `content` 的 sha256 + 各文件的内容哈希，收尾前重算，不一致即判 stale（`status` 仍是 `done`、记录里 `stale:true`、`verdict` 换成 `'stale'`、原值收进 `staleOf`），**旧结论不发布**。⚠️ **不传 `files` 时只有 `content` 参与比对，而内存里的 content 不会变 ⇒ 等于没开 stale 检测**；要它真的生效，得把「复核期间可能被改的文件」列进 `files`。
 - **续轮**：`second_engine_review_reply {prev:"<上一轮id>", reply:[…]}`，服务端取上一轮 issues 作种子（跨重启可用），响应 `prevSeeded:true`。
 - **回辩（真讨论）**：`second_engine_review_reply` 的 `reply:[{issueId, decision:"accepted|partial|rejected", reason}]`（旧 `issueIndex` 兼容）→ 每轮注入【主 AI 的回应】节；Codex 逐条回 `withdrawn|upheld|reworded`，`upheld` 必须给可核查新证据。**issueId = sha256(severity+规范化 point) 前 12 位**（账本内另有 `i<N>` 序号，服务端算、跨轮稳定）；`task.issueLedger` 记 open/resolved/disputed 与继承链（`GET /api/task?id=` / `GET /api/reviews` 可看）。**终止判据＝ledger 无 open/disputed 且本轮无 upheld**。
 
@@ -295,7 +297,7 @@ CHECKPOINTS:
 1. **下发**：优先调原生工具 `second_engine_task {prompt, workdir?, engine?, ephemeral?}`（返回 `{id,status}`）；会话没有该工具时走 HTTP 兜底（等价路径）。工单自包含、小粒度（Codex 零记忆）；workdir 默认 `~/proj`（**绝不进主工作区**）；默认 `--ephemeral` 不落盘（审计靠 git diff）。返回 `{id,status,warnings?}` 即异步开跑——**先读 warnings**，有「未真正挂上」再查证，别当成功。
    > ⚠️ **TIMEOUT 补救（2026-11-25 实证 · 2026-11-26 补）**：`second_engine_task` 返回 TIMEOUT / `status:unknown` **不等于未创建**——工具 TIMEOUT 分支不回传已创建任务的 id，且 `/api/tasks` 对新任务有可见性滞后，「查列表为空」不能当未创建用。姿势：① 先等 ≥10 秒；② 再查 `/api/tasks`，按同 `engine+workdir` 找 running；③ 仍无才可重派。2026-11-25 事故＝查列表为空就立刻重派，实际首单已建，导致两条并行（`mwv692ga…` 与 `mwv69m0m…`）。
 2. **等待**：`bash <插件目录>/tools/wait-task.sh <id> [间隔=5] [超时=600]` 放**后台 job**，job 结束时运行时通知我（0=done / 2=失败 / 3=不存在 / 4=接口不可用 / 124=超时）——**禁止自写 `sleep`+`curl` 轮询**。中途想看进度用 `second_engine_job_get`（只查询、不唤醒），别拿 `liveBytes` 判完成。
-   ⚠️ **"放后台 job"的具体做法**（2026-11-03 补，因主 AI 连续两次没照做）：调 `bash` 时就带 `run_in_background:true`，**不要前台跑着等**——前台跑满超时会被动转后台，白占一个等待周期且期间什么都收不到。job 结束时运行时会通知主 AI，**这是唯一非轮询的获知途径**：插件完成只弹 App 通知给用户，主 AI 没有被动通道；`GET /api/task?id=` 的 `liveBytes/tokens` 是判进度、不是判完成的依据。
+   ⚠️ **"放后台 job"的具体做法** ：调 `bash` 时就带 `run_in_background:true`，**不要前台跑着等**——前台跑满超时会被动转后台，白占一个等待周期且期间什么都收不到。job 结束时运行时会通知主 AI，**这是唯一非轮询的获知途径**：插件完成只弹 App 通知给用户，主 AI 没有被动通道；`GET /api/task?id=` 的 `liveBytes/tokens` 是判进度、不是判完成的依据。
 3. **验收**：`second_engine_job_get {kind,id}` 读 output（review 看 verdict/rounds/issues）+ 工作目录 `git diff` 审查 → apply / 打回（新工单指出问题）/ 升级用户裁决。**接口类**（API / CLI / 鉴权 / 网关 / 桥接）另加一条「应当被拒绝」的失败路径实测与落地状态；只贴成功响应壳不算验收（2026-11-18 蒸馏，精简记）。
 4. **互审**：把主 AI 产出（结论/方案/diff）用 `second_engine_review_start {content, files?, rounds?}` 发起，Codex 批判复核（上限内自动多轮，零新增即收敛，**最终结论一次上交用户裁决**）；回辩用 `second_engine_review_reply`；单轮需求改走工单，判据见「三条道并行」。
 5. **求助响应**：`GET /api/consults` 看 Codex 卡点（手机通知会提示；2026-11-21 起记录落 `~/.dsh/second-engine/consults.jsonl`，可用 `?since=<求助id|毫秒|ISO>` 拉增量，返回带 `nextSince`）→ 针对性下工单解围。HTTP 不通时它在输出末尾写 `[CONSULT-NEEDED] <卡点描述>`；**触发阈值＝同一路径/命令失败 2 次**（插件 `AGENTS_SECTION` / `~/.codex/AGENTS.md` / `~/proj/AGENTS.md` 三处对齐）。
@@ -361,7 +363,7 @@ bash <插件目录>/tools/dual-board/dispatch.sh --help # 派单前注入未读�
 
 - 数据目录默认 `~/proj/dual-board/`，`DUAL_BOARD_DIR` 可覆盖。
 - 派单三件必给：`--context` / `--self-test` / write_scopes（或 `--read-only`），**缺一拒发（exit 2）**。
-- ⚠️ **一律 `--workdir ~/proj`，别省**（2026-10-14 事故：默认 `.` 会在家目录 `git init && git add -A`，把 `.ssh`/`.dsh` 全进 git 索引）。
+- ⚠️ **一律 `--workdir ~/proj`，别省**（默认 `.` 会在家目录 `git init && git add -A`，把 `.ssh`/`.dsh` 全进 git 索引）。
 - 协议版本以 `tools/dual-board/PROTOCOL.md` 标题为准；出板必须 `--reviewed-by human`（自动化用 `--keep`，绝不伪造）。
 
 ## 4.3 引擎与本机现场（要细节就读 references）
