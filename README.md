@@ -471,14 +471,14 @@ echo exec      > ~/.dsh/second-engine-mode.txt   # 切回 exec
 
 协议依据：`/root/proj/appserver-spike/MAPPING.md`（事件 → 归一化字段映射，源自 app-server 生成的 JSON Schema）。
 
-## 支持能力一览（v4.4.4）
+## 支持能力一览（v4.4.5）
 
 | 能力 | 状态 | 说明 |
 |---|---|---|
-| **4.4.4 聊天桥修复 + 协议改名** | ✅ 4.4.4 | ① **聊天桥 busy/写锁修复（P0+P1）**：发送前服务端 `thread/read` 实时复核、`threadReallyBusy()` 忙/空闲/未知三态、WS 重连按 turnId 对账、前端不再本地硬拦截 ② **思考档标签改英文**：`EFFORT_LABELS` → `off/minimal/low/medium/high/xhigh/max` ③ **看板协议改名**：`PROTOCOL.md` 标题→「引擎协作看板协议」 ④ **审计噪声**：child-exit 的 ESRCH 不再记 `process-group-cleanup-failure` |
+| **4.4.5 bug 修复：finalize 收尾 + Pi 错误透传** | ✅ 4.4.5 | ① **Codex exec finalize**：consult 写入 / journal 流读改 1.5 秒有界等待，`finalizingJobs` 整体 try/finally，补收尾日志 ② **Pi**：stderr 尾巴脱敏透传、spawn 错误保留、派单前校验 default provider/model、内置 provider 兼容、拉取模型写回按 id 合并保留元数据 ③ 新增 finalize / Pi 专项测试 |
 
 
-> 4.4.3 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
+> 4.4.4 及更早版本的逐条能力明细，见 [docs/CHANGELOG.md](https://github.com/fengyu-12/dsh-second-engine/blob/master/docs/CHANGELOG.md)。
 
 ## Codex 升到 0.166.0 之后
 
