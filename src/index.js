@@ -61,7 +61,7 @@ import { randomBytes } from 'node:crypto'
 import { WIRE_API, CODEX_DIR, CONFIG_PATH } from './constants.js'
 import { normalizeProvider, normalizeReviewRounds, normalizeReviewWallMs, normalizeReviewTokenLimit, normalizeIssue, REVIEW_DEFAULT_ROUNDS, REVIEW_ROUNDS_CHOICES, REVIEW_DEFAULT_WALL_MS, REVIEW_DEFAULT_TOKEN_LIMIT, REVIEW_MIN_WALL_MS, REVIEW_MIN_TOKEN_LIMIT, asText, ISSUE_REF_RE } from './normalize.js'
 import { noteErr, atomicWriteFileSync, send, readConfigRaw } from './core.js'
-import { consults, consultsForTask, loadRecentConsults, recordConsult } from './consult-journal.js'
+import { consults, consultsForTask, loadRecentConsults, recordConsult, withConsultTimeout, CONSULT_IO_TIMEOUT_MS } from './consult-journal.js'
 export { consults } from './consult-journal.js'
 import { SESSIONS_DIR, PRESET_IDS, DEFAULT_ACTIVE, WEB_SEARCH_MODES, MCP_NAME_PATTERN, TASK_LIST_LIMIT, CONSULT_KEEP_LIMIT, ENGINE_EVENTS_LIMIT, ENGINE_EVENTS_META_BYTES, PROGRESS_LIMIT, INDEPENDENT_SOURCES, QUORUM_NOTE, REVIEW_ID_PATTERN, REVIEW_MIN_ROUNDS, REVIEW_MAX_ROUNDS, errMsg, sessionsBytesCached, invalidIdError, wireApiError, countPiJsonl, PI_CHANNEL_APIS, CODEX_WIRE_OPTIONS, PI_WIRE_OPTIONS, PI_SETTINGS_PATH, readPiModelMemory, rememberPiModel, readPiJson, PI_WRITE_QUEUES, readPiJsonStrict, PI_API_SET, PI_PROVIDER_ID_RE, PI_PROVIDER_ID_BLOCKED, piProvidersBag, piHasProvider, sendPiWriteError, PROTECTED_IDS, modelsUrl, bigmodelAuxModelsUrl, readPiMcp, MCP_ROUTE_PREFIX, compareVersions, resolvePiProvider, PRESET_PROVIDERS, SUPPORTED_WIRE_APIS, ID_PATTERN, PI_MCP_PATH, sessionsBytes } from './core.js'
 export { SESSIONS_DIR, PRESET_IDS, DEFAULT_ACTIVE, WEB_SEARCH_MODES, MCP_NAME_PATTERN, TASK_LIST_LIMIT, CONSULT_KEEP_LIMIT, ENGINE_EVENTS_LIMIT, ENGINE_EVENTS_META_BYTES, PROGRESS_LIMIT, INDEPENDENT_SOURCES, QUORUM_NOTE, REVIEW_ID_PATTERN, REVIEW_MIN_ROUNDS, REVIEW_MAX_ROUNDS, errMsg, sessionsBytesCached, invalidIdError, wireApiError, countPiJsonl, PI_CHANNEL_APIS, CODEX_WIRE_OPTIONS, PI_WIRE_OPTIONS, PI_SETTINGS_PATH, readPiModelMemory, rememberPiModel, readPiJson, PI_WRITE_QUEUES, readPiJsonStrict, PI_API_SET, PI_PROVIDER_ID_RE, PI_PROVIDER_ID_BLOCKED, piProvidersBag, piHasProvider, sendPiWriteError, PROTECTED_IDS, modelsUrl, bigmodelAuxModelsUrl, readPiMcp, MCP_ROUTE_PREFIX, compareVersions, resolvePiProvider } from './core.js'
@@ -1610,43 +1610,67 @@ export function startWatchdog(task) { rtOf(task).startWatchdog() }
 // 当前唯一调用方 finalizeReview 只传这两个复核专属字段，故按白名单收口。
 const FINALIZE_EXTRA_ALLOWED = new Set(['verdict', 'error'])
 const finalizingJobs = new WeakSet()
+const FINALIZE_CONSULT_TIMEOUT_MS = CONSULT_IO_TIMEOUT_MS + 100
+
+function finalizeLog(task, message) {
+  try { console.log(`[second-engine] finalize ${String(task?.id ?? '')}: ${message}`) } catch { /* best effort */ }
+}
 
 export function isFinalizingJob(task) { return finalizingJobs.has(task) }
 
 export async function finalizeJob(task, exitCode, status, extra) {
   if (task.endedAt != null || isFinalizingJob(task)) return false
   finalizingJobs.add(task)
-  clearCancelTimers(task)
-  stopWatchdog(task)
-  const endedAt = Date.now()
-  // Keep the job running in the API until output includes the persisted consults.
-  let fresh = []
-  try { fresh = await consultsForTask(task.id) } catch (e) { noteErr('consult-read', e) }
-  finally { finalizingJobs.delete(task) }
-  // exitCode 省略 = 保留调用方已记的值：复核每轮在 runReview 里自记 exitCode，不能覆盖。
-  if (exitCode !== undefined) rtOf(task).setExitCode(exitCode)
-  task.status = status
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (FINALIZE_EXTRA_ALLOWED.has(k)) task[k] = v
-      else noteErr('finalizeJob.extra', new Error(`拒绝未知 extra 字段: ${k}`))
+  finalizeLog(task, 'start')
+  let completed = false
+  try {
+    clearCancelTimers(task)
+    stopWatchdog(task)
+    const endedAt = Date.now()
+    // Keep the job running in the API until output includes the persisted consults,
+    // but never let a journal append/read hold the terminal state indefinitely.
+    let fresh = []
+    try {
+      fresh = await withConsultTimeout(
+        consultsForTask(task.id),
+        FINALIZE_CONSULT_TIMEOUT_MS,
+        'finalize consult read',
+      )
+      finalizeLog(task, fresh.timedOut === true ? `consult timeout, using ${fresh.length} cached` : `consult returned ${fresh.length}`)
+    } catch (e) {
+      noteErr('consult-read', e)
+      finalizeLog(task, `consult ${e?.code === 'ETIMEDOUT' ? 'timeout' : 'error'}`)
     }
+    // exitCode 省略 = 保留调用方已记的值：复核每轮在 runReview 里自记 exitCode，不能覆盖。
+    if (exitCode !== undefined) rtOf(task).setExitCode(exitCode)
+    task.status = status
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        if (FINALIZE_EXTRA_ALLOWED.has(k)) task[k] = v
+        else noteErr('finalizeJob.extra', new Error(`拒绝未知 extra 字段: ${k}`))
+      }
+    }
+    // 读 -o 输出（头尾截断），成功才覆盖：复核轮文件在 readReviewOut 里逐轮已删、
+    // 工单也可能没生成输出文件 —— 读不到时保留现有 output，这是常态不是错误。
+    const jobOutPath = rtOf(task).getOutPath()
+    try { task.output = readHeadTail(jobOutPath, TASK_OUTPUT_CLIP) } catch { /* 保留现有 output */ }
+    // A 方案（2026-10-17 用户定）：过程流 `.live` 同样在收尾时删除 —— ephemeral 工单跑完
+    // 不在磁盘留任何输出。要事后回看过程就勾「保留会话」（ephemeral:false，走 rollout）。
+    // 复核被熔断时本轮 -o 文件还在（readReviewOut 没跑到），这里一并回收，不再单靠 keepDays。
+    try { unlinkSync(jobOutPath) } catch { /* 文件可能本就没生成/已被逐轮清理，忽略 */ }
+    try { unlinkSync(`${jobOutPath}.live`) } catch { /* 未生成或已被清，忽略 */ }
+    try { unlinkSync(`${jobOutPath}.live.1`) } catch { /* 轮转备份同一收尾时机删除 */ }
+    try { appendConsultBlock(task, () => fresh) } catch (e) { noteErr('consult', e) }
+    task.endedAt = endedAt
+    finishSpawnAudit(rtOf(task).child(), exitCode, rtOf(task).child()?.signalCode, new Date(task.endedAt).toISOString())
+    accountJob(task)
+    completed = true
+    finalizeLog(task, `end status=${task.status}`)
+    return true
+  } finally {
+    finalizingJobs.delete(task)
+    if (!completed) finalizeLog(task, 'end aborted')
   }
-  // 读 -o 输出（头尾截断），成功才覆盖：复核轮文件在 readReviewOut 里逐轮已删、
-  // 工单也可能没生成输出文件 —— 读不到时保留现有 output，这是常态不是错误。
-  const jobOutPath = rtOf(task).getOutPath()
-  try { task.output = readHeadTail(jobOutPath, TASK_OUTPUT_CLIP) } catch { /* 保留现有 output */ }
-  // A 方案（2026-10-17 用户定）：过程流 `.live` 同样在收尾时删除 —— ephemeral 工单跑完
-  // 不在磁盘留任何输出。要事后回看过程就勾「保留会话」（ephemeral:false，走 rollout）。
-  // 复核被熔断时本轮 -o 文件还在（readReviewOut 没跑到），这里一并回收，不再单靠 keepDays。
-  try { unlinkSync(jobOutPath) } catch { /* 文件可能本就没生成/已被逐轮清理，忽略 */ }
-  try { unlinkSync(`${jobOutPath}.live`) } catch { /* 未生成或已被清，忽略 */ }
-  try { unlinkSync(`${jobOutPath}.live.1`) } catch { /* 轮转备份同一收尾时机删除 */ }
-  try { appendConsultBlock(task, () => fresh) } catch (e) { noteErr('consult', e) }
-  task.endedAt = endedAt
-  finishSpawnAudit(rtOf(task).child(), exitCode, rtOf(task).child()?.signalCode, new Date(task.endedAt).toISOString())
-  accountJob(task)
-  return true
 }
 
 // 工单收尾：统一走 finalizeJob。

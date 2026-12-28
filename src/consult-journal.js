@@ -11,6 +11,25 @@ const appendFlags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT 
 export const consults = []
 let cacheReady
 let writes = Promise.resolve()
+export const CONSULT_IO_TIMEOUT_MS = 1500
+
+function timeoutError(label, timeoutMs) {
+  const error = new Error(`${label} timeout after ${timeoutMs}ms`)
+  error.code = 'ETIMEDOUT'
+  return error
+}
+
+export function withConsultTimeout(promise, timeoutMs, label = 'consult IO') {
+  const ms = Math.max(1, Math.floor(Number(timeoutMs) || CONSULT_IO_TIMEOUT_MS))
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutError(label, ms)), ms)
+    timer.unref?.()
+  })
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
 
 // The cache is hydrated once. Disk reads stream the journal so the cache stays bounded.
 async function* readJournal() {
@@ -76,10 +95,49 @@ export async function consultsSince(since) {
 }
 
 export async function consultsForTask(taskId) {
-  await writes
   const result = []
-  for await (const entry of readJournal()) {
-    if (entry.taskId === taskId) result.push(entry)
+  const seen = new Set()
+  const cacheEntries = []
+  const cacheSeen = new Set()
+  let timedOut = false
+  const rememberMatch = (entry) => {
+    if (entry?.taskId !== taskId || seen.has(entry.id)) return
+    seen.add(entry.id)
+    result.push(entry)
   }
+  const rememberCacheMatch = (entry) => {
+    if (entry?.taskId !== taskId || cacheSeen.has(entry.id)) return
+    cacheSeen.add(entry.id)
+    cacheEntries.push(entry)
+  }
+  // recordConsult remembers before enqueueing the append, so this cache keeps a
+  // just-arrived consult visible even if the disk append is slow or stuck.
+  for (const entry of consults) rememberCacheMatch(entry)
+
+  // Read and wait for the append concurrently. A stuck append must not prevent
+  // already persisted consults from being recovered from the journal.
+  const writeWait = withConsultTimeout(writes, CONSULT_IO_TIMEOUT_MS, 'consult append wait')
+    .catch(e => {
+      if (e?.code === 'ETIMEDOUT') timedOut = true
+      noteErr('consult-append-wait', e)
+      if (e?.code !== 'ETIMEDOUT') throw e
+    })
+  const read = (async () => {
+    for await (const entry of readJournal()) rememberMatch(entry)
+  })()
+  const readWait = withConsultTimeout(read, CONSULT_IO_TIMEOUT_MS, 'consult journal read')
+    .catch(e => {
+      if (e?.code === 'ETIMEDOUT') timedOut = true
+      noteErr('consult-read', e)
+      if (e?.code !== 'ETIMEDOUT') throw e
+    })
+  await Promise.all([writeWait, readWait])
+  // A consult can arrive while the journal is being read. Add any such entries
+  // after the disk pass, preserving journal order whenever the read completed.
+  for (const entry of consults) rememberCacheMatch(entry)
+  for (const entry of cacheEntries) rememberMatch(entry)
+  // Internal marker consumed by finalizeJob for a diagnostic timeout log. It is
+  // non-enumerable so callers still receive the historical array shape.
+  Object.defineProperty(result, 'timedOut', { value: timedOut, enumerable: false })
   return result
 }
