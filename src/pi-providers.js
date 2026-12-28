@@ -208,6 +208,36 @@ export async function piProviderAdd(req, res) {
 }
 
 // --- 来自 src/index.js（段 12/12）---
+export function piProviderConfigError(options = {}) {
+  const settings = readPiJson(options.settingsPath || PI_SETTINGS_PATH)
+  const provider = typeof settings.defaultProvider === 'string' ? settings.defaultProvider.trim() : ''
+  const model = typeof settings.defaultModel === 'string' ? settings.defaultModel.trim() : ''
+  if (provider === '' || model === '') return `Pi 默认 provider/model 未配置：provider=${provider || '(空)'}，model=${model || '(空)'}`
+  const doc = readPiJson(options.modelsPath || PI_MODELS_PATH)
+  const bag = doc.providers !== null && typeof doc.providers === 'object' ? doc.providers : {}
+  const hasEntry = Object.prototype.hasOwnProperty.call(bag, provider)
+  const entry = hasEntry && bag[provider] !== null && typeof bag[provider] === 'object' ? bag[provider] : null
+  // Pi 内置 provider 的清单由 Pi 自己提供；models.json 的覆盖层可以不存在，或只含
+  // apiKey/baseUrl 等字段。只有显式 models（包括显式 []）才约束内置 provider。
+  if (PI_PROVIDERS.includes(provider) && (entry === null || !Object.prototype.hasOwnProperty.call(entry, 'models'))) return ''
+  if (entry === null) return `Pi 默认 provider 不存在：provider=${provider}，model=${model}`
+  const models = Array.isArray(entry.models) ? entry.models.map((m) => typeof m === 'string' ? m : m?.id).filter((m) => typeof m === 'string' && m !== '') : []
+  if (models.length === 0) return `Pi 默认 provider 的 models 为空：provider=${provider}，model=${model}`
+  return ''
+}
+
+export function persistFetchedModels(id, models, modelsPath = PI_MODELS_PATH) {
+  return piWriteJson(modelsPath, (doc) => {
+    const bag = piProvidersBag(doc)
+    const prev = piHasProvider(bag, id) && bag[id] !== null && typeof bag[id] === 'object' ? bag[id] : {}
+    const existing = Array.isArray(prev.models) ? prev.models : []
+    const ids = new Set(existing.map((m) => typeof m === 'string' ? m : m?.id).filter((m) => typeof m === 'string' && m !== ''))
+    const additions = models.filter((model) => typeof model === 'string' && model !== '' && !ids.has(model)).map((model) => ({ id: model }))
+    bag[id] = { ...prev, models: [...existing, ...additions] }
+    return doc
+  })
+}
+
 export function piProviderIdError(id) {
   if (id === '') return '缺少 id'
   if (!PI_PROVIDER_ID_RE.test(id)) return 'id 格式不合法（只允许字母数字开头，后接字母数字下划线连字符，最长 40）'
@@ -442,7 +472,13 @@ export async function piModels(req, res) {
         }
       }
       if (models.length > 0) {
-        send(res, { ok: true, id, models, sources: urls })
+        try {
+          await persistFetchedModels(id, models)
+        } catch (e) {
+          send(res, { ok: false, id, models: localModels, error: `模型已拉取但写回 models.json 失败：${errMsg(e)}` }, 500)
+          return
+        }
+        send(res, { ok: true, id, models, persisted: true, sources: urls })
         return
       }
       // 远端拉不到 → 回落本地已配，并把失败原因说清楚（不假装成功、不编模型名）。

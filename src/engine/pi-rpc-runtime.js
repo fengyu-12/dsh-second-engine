@@ -38,6 +38,14 @@ const RAW_LIMIT = 50
 const PENDING_LIMIT = 64
 /** stderr 环形尾巴字节数：只在排障时读，不参与任何状态判定。 */
 const STDERR_TAIL_BYTES = 8192
+
+export function redactPiStderr(value, secrets = []) {
+  let text = String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim()
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length >= 8) text = text.split(secret).join('[REDACTED]')
+  }
+  return text
+}
 /** stdin 在写队列字节上限（背压保护，见「写命令」）。 */
 const STDIN_QUEUE_BYTES = 1024 * 1024
 /** events() 无新事件时的最长等待（避免忙等，也保证 ended 能被观察到）。 */
@@ -300,9 +308,20 @@ export function createPiRpcRuntime(task, deps = {}) {
    * （json.md「RPC-only events」：它复用发起 `bash` 命令的 id）—— 所以下面分发时，带 id 的
    * session event 绝不能被当成命令回执吃掉。
    */
+  function stderrMessage() {
+    let text = redactPiStderr(Buffer.concat(stderrTail).toString('utf8'), Object.values({ ...process.env, ...env }))
+    text = text.replace(/(Bearer\s+|api[-_ ]?key[=: ]+|token[=: ]+)[^\s,;]+/gi, '$1[REDACTED]')
+    return text.slice(-STDERR_TAIL_BYTES)
+  }
+
+  function unavailableError(prefix = 'pi rpc 子进程不可用') {
+    const detail = stderrMessage() || (typeof child?.error?.message === 'string' ? child.error.message : '')
+    return new Error(detail === '' ? prefix : `${prefix}：${detail}`)
+  }
+
   function sendCommand(type, fields = {}, timeoutMs = commandTimeoutMs) {
     if (!COMMAND_SET.has(type)) return Promise.reject(new Error(`未知的 pi RPC 命令：${type}`))
-    if (child === null || stdinEnded) return Promise.reject(new Error('pi rpc 子进程不可用'))
+    if (child === null || stdinEnded) return Promise.reject(unavailableError())
     if (pending.size >= PENDING_LIMIT) return Promise.reject(new Error('待回执命令过多，暂停下发'))
     const id = nextId(type)
     return new Promise((resolve, reject) => {
@@ -321,8 +340,8 @@ export function createPiRpcRuntime(task, deps = {}) {
         if (entry.timer !== null) clearTimeout(entry.timer)
         pending.delete(id)
         // 优先报 spawn 失败原因（ENOENT 之类），其次才是 stdin 状态。
-        const reason = typeof child?.error?.message === 'string' ? child.error.message
-          : (stdinEnded ? 'stdin 已关闭' : (child?.stdin?.destroyed === true ? 'stdin 已毁' : '背压超限'))
+        const reason = stderrMessage() || (typeof child?.error?.message === 'string' ? child.error.message
+          : (stdinEnded ? 'stdin 已关闭' : (child?.stdin?.destroyed === true ? 'stdin 已毁' : '背压超限')))
         reject(new Error(`pi rpc 命令下发失败：${reason}`))
       }
     })
@@ -585,8 +604,9 @@ export function createPiRpcRuntime(task, deps = {}) {
       // completion」）：监听器在 spawn 后立刻挂好，天然满足，不需要 RpcClient 那套 promptAndWait。
       child.on('error', (e) => {
         // 启动失败（ENOENT / 无权限）**不会触发 exit** —— 这里兜底，语义同 index.js。
-        rt.setAppError(`pi rpc spawn 失败：${e?.message ?? e}`)
-        rejectAllPending('pi rpc 子进程错误')
+        const reason = stderrMessage() || (e?.message ?? e)
+        rt.setAppError(`pi rpc spawn 失败：${reason}`)
+        rejectAllPending(`pi rpc 子进程错误：${reason}`)
         // 2026-10-31 修：spawn 失败走不到 exit，漏 finalize 会让 donePromise 一直挂着等上层
         // 超时（子进程根本不存在，wait 永不 resolve）。finalize 有 ended 幂等哨兵，之后即便
         // 真来了 exit 也不会重复落定，所以这里放心收尾。
@@ -597,10 +617,14 @@ export function createPiRpcRuntime(task, deps = {}) {
       child.on('exit', (code, signal) => {
         flushTail()
         rt.setLastSignal(signal)
-        rejectAllPending('pi rpc 子进程已退出')
+        const reason = stderrMessage()
+        rejectAllPending(reason === '' ? 'pi rpc 子进程已退出' : `pi rpc 子进程已退出：${reason}`)
         rt.stopWatchdog()
+        // 非零退出必须把 stderr 真因带进 task/API；零退出的诊断噪声不应伪造成失败。
+        const exitCode = Number.isInteger(code) ? code : -1
+        const error = exitCode !== 0 && reason !== '' ? reason : undefined
         // 唯一收尾入口仍是 finalize（合同铁律：runtime 不在事件回调里自己落定状态）。
-        void rt.finalize({ exitCode: Number.isInteger(code) ? code : -1, signal: signal ?? undefined })
+        void rt.finalize({ exitCode, signal: signal ?? undefined, error })
       })
 
       // 先拉一份 get_state 填缓存（await 的是**命令回执**，不是模型完成）。
@@ -690,7 +714,7 @@ export function createPiRpcRuntime(task, deps = {}) {
           agentEnd,                 // {willRetry} ← json.md agent_end
           pendingCommands: pending.size,
           stdinQueuedBytes: stdinQueueBytes,
-          stderrTail: Buffer.concat(stderrTail).toString('utf8'),
+          stderrTail: redactPiStderr(Buffer.concat(stderrTail).toString('utf8'), Object.values({ ...process.env, ...env })),
         },
       }
     },

@@ -90,6 +90,11 @@ export function registerNativeTools(ctx, { service = nativeJobService, timeoutMs
               const requested = args.engine || snapshot.active
               if (args.engine && args.engine !== snapshot.active) warnings.push(`engine=${args.engine} 但当前 active=${snapshot.active}，任务会按 ${args.engine} 派发`)
               const engine = snapshot.engines?.find(item => item.id === requested)
+              if (requested === 'pi') {
+                const { piProviderConfigError } = await import('./pi-providers.js')
+                const configError = piProviderConfigError()
+                if (configError !== '') return errorResult('PI_CONFIG_INVALID', configError, 400)
+              }
               if (!engine || !engine.available) warnings.push(`该引擎不可用: ${requested}`)
               if (!engine?.keyConfigured) warnings.push('该引擎未配置 key')
             } catch { warnings.push('派单预检失败，无法确认当前引擎状态') }

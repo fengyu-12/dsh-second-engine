@@ -6,7 +6,7 @@ import { send, ENGINE_EVENTS_LIMIT, ENGINE_EVENTS_META_BYTES, PROGRESS_LIMIT, bi
 import { activeEngineId } from './engine/registry.js'
 import { CANCEL_FORCE_FINALIZE_MESSAGE, CANCEL_FORCE_FINALIZE_MS, CANCEL_RETRY_MS, readBody } from './io.js'
 import { extractModels } from './parse.js'
-import { piModels } from './pi-providers.js'
+import { piModels, piProviderConfigError } from './pi-providers.js'
 import { resolveCodexBinary } from './review-core.js'
 import { tasks } from './state.js'
 import { tokenTotal } from './token-ledger.js'
@@ -311,6 +311,8 @@ export function startClaudeTask({ res, id, outPath, workdir, prompt, model, allo
 }
 
 export function startPiTask({ res, id, outPath, workdir, prompt, model, provider, boardId }) {
+  const configError = piProviderConfigError()
+  if (configError !== '') return send(res, { ok: false, error: configError }, 400)
   const task = {
     id,
     boardId,
